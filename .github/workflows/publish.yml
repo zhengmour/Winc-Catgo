@@ -1,0 +1,224 @@
+name: Publish Winc-Catgo for Windows
+on:
+  schedule:
+    - cron: '47 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the release inputs are unchanged
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: winc-catgo-release
+  cancel-in-progress: false
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    outputs:
+      winc_tag: ${{ steps.resolve.outputs.winc_tag }}
+      catgo_tag: ${{ steps.resolve.outputs.catgo_tag }}
+      catgo_version: ${{ steps.resolve.outputs.catgo_version }}
+      release_version: ${{ steps.resolve.outputs.release_version }}
+      inputs: ${{ steps.resolve.outputs.inputs }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - name: Resolve latest stable releases
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          winc=$(gh api repos/DEEIX-AI/Winc/releases/latest --jq .tag_name)
+          catgo=$(gh api repos/Hello-QM/catgo-LRG/releases/latest --jq .tag_name)
+          [[ "$winc" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$catgo" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          winc_commit=$(gh api "repos/DEEIX-AI/Winc/commits/$winc" --jq .sha)
+          catgo_commit=$(gh api "repos/Hello-QM/catgo-LRG/commits/$catgo" --jq .sha)
+          inputs="$winc $winc_commit / $catgo $catgo_commit / $GITHUB_SHA"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select(.draft == false and .prerelease == false)][0].body // ""')
+          build=true
+          if [[ "$FORCE" != true ]] && grep -Fxq "Build inputs: $inputs" <<< "$latest"; then
+            build=false
+          fi
+          {
+            echo "winc_tag=$winc"
+            echo "catgo_tag=$catgo"
+            echo "catgo_version=${catgo#v}"
+            echo "release_version=${winc#v}-catgo.$((GITHUB_RUN_NUMBER + 3))"
+            echo "inputs=$inputs"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+  winc:
+    needs: upstream
+    if: needs.upstream.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      WINC_BUILD_VERSION: ${{ needs.upstream.outputs.release_version }}
+      WINC_BUNDLED_CATGO_VERSION: ${{ needs.upstream.outputs.catgo_version }}
+      WINC_UPDATE_PUBLIC_KEY: ${{ vars.WINC_UPDATE_PUBLIC_KEY }}
+      WINC_UPDATE_CHANNELS: catgo=https://github.com/${{ github.repository }}/releases/latest/download
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_INCREMENTAL: 0
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply integration to the Winc tag
+        env:
+          WINC_TAG: ${{ needs.upstream.outputs.winc_tag }}
+          CATGO_TAG: ${{ needs.upstream.outputs.catgo_tag }}
+          BUILD_INPUTS: ${{ needs.upstream.outputs.inputs }}
+        run: |
+          set -euo pipefail
+          test -n "$WINC_UPDATE_PUBLIC_KEY"
+          bash scripts/integrate.sh "$WINC_TAG" "$CATGO_TAG" winc
+          read -r _ expected_sha _ <<< "$BUILD_INPUTS"
+          test "$(git -C winc rev-parse HEAD)" = "$expected_sha"
+          test "$(cat winc/VERSION)" = "${WINC_TAG#v}"
+      - name: Build Windows and SSH executables
+        working-directory: winc
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+          cargo build --release --locked --target x86_64-pc-windows-gnu -p winc -p winc-pty --features winc/catgo
+          cargo xtask server linux
+          target_dir=target/x86_64-pc-windows-gnu/release
+          mkdir ../binaries
+          cp "$target_dir"/{winc.exe,winc-pty.exe} target/remote-server/winc-server-Linux-* LICENSE NOTICE ../binaries/
+          loader=$(find "$target_dir/build" -path '*/out/x64/WebView2Loader.dll' -print -quit)
+          test -n "$loader"
+          cp "$loader" ../binaries/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winc-binaries
+          path: binaries/
+          if-no-files-found: error
+
+  catgo:
+    needs: upstream
+    if: needs.upstream.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CATGO_VERSION: ${{ needs.upstream.outputs.catgo_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the SSH runtime
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: --no-compile \
+            --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 \
+            --platform manylinux2014_x86_64 --platform manylinux2010_x86_64 \
+            --target site "catgo[full]==$CATGO_VERSION"
+          PYTHONPATH=site python -c 'import catgo; from pathlib import Path; assert (Path(catgo.__file__).parent / "web/index.html").is_file()'
+          mkdir linux
+          tar -czf linux/catgo-linux-x86_64-py312.tar.gz -C site .
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: catgo-linux
+          path: linux/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Build and smoke-test the portable Windows runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip' -OutFile python.zip
+          if ((Get-FileHash python.zip).Hash.ToLowerInvariant() -ne '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3') {
+            throw 'Embedded Python checksum mismatch'
+          }
+          Expand-Archive -LiteralPath python.zip -DestinationPath runtime
+          Set-Content -LiteralPath runtime/python312._pth -Encoding ascii -Value @('python312.zip', '.', 'Lib\site-packages', 'import site')
+          python -m pip install --only-binary=:all: --no-compile --target runtime/Lib/site-packages "catgo[full]==$env:CATGO_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./runtime/python.exe -c 'import os, importlib.metadata as m; from pathlib import Path; import catgo, uvicorn, ase, winpty; assert m.version("catgo") == os.environ["CATGO_VERSION"]; assert (Path(catgo.__file__).parent / "web/index.html").is_file()'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory windows | Out-Null
+          python scripts/package.py windows-runtime runtime windows/catgo-windows.zip
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: catgo-windows
+          path: windows/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [upstream, winc, catgo]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.upstream.outputs.release_version }}
+      CATGO_VERSION: ${{ needs.upstream.outputs.catgo_version }}
+      BUILD_INPUTS: ${{ needs.upstream.outputs.inputs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: inputs
+      - name: Assemble release packages
+        run: |
+          python3 scripts/package.py packages inputs/winc-binaries inputs/catgo-windows/catgo-windows.zip \
+            inputs/catgo-linux/catgo-linux-x86_64-py312.tar.gz "$CATGO_VERSION" output
+      - name: Sign packages and publish together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
+          PUBLIC_KEY: ${{ vars.WINC_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY"
+          key="$RUNNER_TEMP/winc-update.key"
+          umask 077
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          publisher=scripts/release/windows/catgo-channel.mjs
+          test "$(node "$publisher" init "$key")" = "$PUBLIC_KEY"
+
+          tag="v$VERSION"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+          node "$publisher" publish "$key" release "$VERSION" output/update.zip "$base"
+          cp output/Winc-Catgo-Portable-windows-x64.zip release/
+          (cd release && sha256sum ./*.zip > SHA256SUMS.txt)
+          {
+            printf 'Winc with built-in Catgo %s for Windows x64.\n\n' "$CATGO_VERSION"
+            printf 'First install: extract **Winc-Catgo-Portable-windows-x64.zip** and run **winc.exe**. Existing installations on this channel can update through Settings → About → Software Update.\n\n'
+            printf 'Build inputs: %s\n' "$BUILD_INPUTS"
+            printf '\n[Winc source](https://github.com/DEEIX-AI/Winc) · [CatGo source](https://github.com/Hello-QM/catgo-LRG)\n'
+          } > output/notes.md
+
+          if gh release view "$tag" --json isDraft --jq .isDraft > output/draft; then
+            if ! grep -Fxq true output/draft; then
+              echo "Release $tag is already published"
+              exit 0
+            fi
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Winc-Catgo $VERSION" --notes-file output/notes.md
+          fi
+          gh release upload "$tag" release/* --clobber
+          gh release edit "$tag" --draft=false --latest
